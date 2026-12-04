@@ -121,9 +121,12 @@ namespace CemeteryTransfers
         {
             if (data.m_LongTermStorage || data.m_ProcessingRate <= 0) return 0;
             int stored = EntityManager.GetComponentData<DeathcareFacility>(site).m_LongTermStoredCount;
-            int room = data.m_StorageCapacity - Occupancy(site, stored);
-            return math.max(0, room - data.m_StorageCapacity / 2);
+            return TransferIntakeRoom(data.m_StorageCapacity, Occupancy(site, stored));
         }
+
+        // A transfer may fill at most half of the slots, even when capacity is odd.
+        private static int TransferIntakeRoom(int capacity, int occupied) =>
+            math.max(0, capacity / 2 - occupied);
 
         private bool HasSpareHearse(Entity site, DeathcareFacilityData data)
         {

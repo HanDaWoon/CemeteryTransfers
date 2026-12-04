@@ -31,6 +31,16 @@ foreach ($entry in $targets.GetEnumerator()) {
     }
 }
 
+$intake = $system.GetMethod('TransferIntakeRoom', [Reflection.BindingFlags]'Static,NonPublic').CreateDelegate([Func[int,int,int]])
+foreach ($capacity in @(1,2,3,99,100,101,[int]::MaxValue)) {
+    $allowed = [int][Math]::Floor($capacity / 2.0)
+    foreach ($occupied in @(0, [Math]::Max(0,$allowed - 1), $allowed, ($allowed + 1), $capacity)) {
+        if ($intake.Invoke($capacity,$occupied) -ne [Math]::Max(0,$allowed - $occupied)) {
+            throw "Crematorium $occupied/$capacity did not retain its regular intake reserve."
+        }
+    }
+}
+
 # Both dispatch and the arrival-time recheck must apply the same tested policy.
 $null = [Reflection.Assembly]::LoadFrom((Join-Path $managed 'Colossal.Mono.Cecil.dll'))
 $module = [Colossal.Mono.Cecil.ModuleDefinition]::ReadModule($dll)
@@ -43,6 +53,13 @@ try {
                 $_.Operand.DeclaringType.FullName -eq $system.FullName
         }
         if (!$callsPolicy) { throw "$name does not call the tested transfer policy." }
+        if (!($caller.Body.Instructions | Where-Object { $_.Operand.Name -eq 'IntakeRoom' })) {
+            throw "$name does not recheck crematorium intake capacity."
+        }
+    }
+    $facilityIntake = $type.Methods | Where-Object Name -eq 'IntakeRoom'
+    if (!($facilityIntake.Body.Instructions | Where-Object { $_.Operand.Name -eq 'TransferIntakeRoom' })) {
+        throw 'Facility intake bypasses the tested reserve calculation.'
     }
 } finally { $module.Dispose() }
 
@@ -172,4 +189,4 @@ Run-Round 1 @() '10'
 Assert-Order '5,20,2,10'
 Set-Demand @()
 Assert-Order ''
-Write-Output "Passed $checks capacity checks, dispatch/arrival policy calls, all four save layouts and round-robin dispatch checks."
+Write-Output "Passed $checks cemetery capacity checks, 35 crematorium reserve checks, dispatch/arrival policy calls, four save layouts and round-robin dispatch."
