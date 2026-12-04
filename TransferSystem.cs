@@ -1,0 +1,398 @@
+using System.Collections.Generic;
+using Colossal.Serialization.Entities;
+using Game;
+using Game.Areas;
+using Game.Buildings;
+using Game.City;
+using Game.Common;
+using Game.Net;
+using Game.Objects;
+using Game.Pathfind;
+using Game.Prefabs;
+using Game.SceneFlow;
+using Game.Simulation;
+using Game.Tools;
+using Game.Vehicles;
+using Unity.Collections;
+using Unity.Entities;
+using Unity.Jobs;
+using Unity.Mathematics;
+using Debug = UnityEngine.Debug;
+using DeathcareFacility = Game.Buildings.DeathcareFacility;
+using Hearse = Game.Vehicles.Hearse;
+using Random = Unity.Mathematics.Random;
+
+namespace CemeteryTransfers
+{
+    public sealed partial class TransferSystem : GameSystemBase, IDefaultSerializable
+    {
+        private const uint DispatchInterval = 2048;
+        private const uint RetryInterval = TimeSystem.kTicksPerDay / 8;
+        private const uint TripTimeout = TimeSystem.kTicksPerDay / 2;
+        private const int MaxLoad = 4;
+        private EntityQuery facilities, vehiclePrefabs, movingHearses;
+        private HealthcareVehicleSelectData selector;
+        private SimulationSystem simulation;
+        private CityConfigurationSystem configuration;
+        private readonly List<Trip> trips = new List<Trip>();
+        private readonly List<FailedPair> failures = new List<FailedPair>();
+        private readonly Dictionary<Entity, int> cemeteryLoads = new Dictionary<Entity, int>();
+        private readonly DispatchRotation rotation = new DispatchRotation();
+        private readonly List<(Entity Site, DeathcareFacilityData Data, float3 Position, int Room)> crematoria =
+            new List<(Entity, DeathcareFacilityData, float3, int)>();
+        private uint lastDispatch;
+        private bool scanned;
+
+        private struct Trip
+        {
+            public Entity Cemetery, Crematorium, Vehicle;
+            public uint Start;
+            public int Capacity, Cargo;
+        }
+
+        private struct FailedPair
+        {
+            public Entity Cemetery, Crematorium;
+            public uint Frame;
+        }
+
+        protected override void OnCreate()
+        {
+            base.OnCreate();
+            simulation = World.GetOrCreateSystemManaged<SimulationSystem>();
+            configuration = World.GetOrCreateSystemManaged<CityConfigurationSystem>();
+            selector = new HealthcareVehicleSelectData(this);
+            vehiclePrefabs = GetEntityQuery(HealthcareVehicleSelectData.GetEntityQueryDesc());
+            movingHearses = GetEntityQuery(new EntityQueryDesc {
+                All = new[] { ComponentType.ReadOnly<CarCurrentLane>(), ComponentType.ReadOnly<Hearse>(),
+                    ComponentType.ReadOnly<PathOwner>(), ComponentType.ReadOnly<Target>(), ComponentType.ReadOnly<Owner>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>() }
+            });
+            facilities = GetEntityQuery(new EntityQueryDesc {
+                All = new[] { ComponentType.ReadOnly<Building>(), ComponentType.ReadWrite<DeathcareFacility>(),
+                    ComponentType.ReadOnly<Game.Objects.Transform>(), ComponentType.ReadOnly<PrefabRef>(),
+                    ComponentType.ReadOnly<Patient>(), ComponentType.ReadOnly<Efficiency>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>(), ComponentType.ReadOnly<Temp>(),
+                    ComponentType.ReadOnly<Destroyed>(), ComponentType.ReadOnly<Abandoned>(),
+                    ComponentType.ReadOnly<UnderConstruction>(), ComponentType.ReadOnly<Game.Objects.OutsideConnection>() }
+            });
+        }
+
+        public override int GetUpdateInterval(SystemUpdatePhase phase) => 16;
+        public override int GetUpdateOffset(SystemUpdatePhase phase) => 11;
+
+        protected override void OnUpdate()
+        {
+            if (!GameManager.instance.gameMode.IsGame()) return;
+            uint frame = simulation.frameIndex;
+            for (int i = trips.Count - 1; i >= 0; i--)
+                if (AdvanceTrip(trips[i], i, frame)) trips.RemoveAt(i);
+            if (scanned && frame - lastDispatch < DispatchInterval) return;
+            lastDispatch = frame;
+            scanned = true;
+            Dispatch(frame);
+        }
+
+        private bool TryFacility(Entity entity, out DeathcareFacilityData data)
+        {
+            data = default;
+            if (!EntityManager.Exists(entity) || !facilities.MatchesIgnoreFilter(entity)) return false;
+            var building = EntityManager.GetComponentData<Building>(entity);
+            if (BuildingUtils.CheckOption(building, BuildingOption.Inactive) ||
+                !EntityManager.Exists(building.m_RoadEdge)) return false;
+            var efficiency = EntityManager.GetBuffer<Efficiency>(entity, true);
+            if (BuildingUtils.GetImmediateEfficiency(efficiency) <= 0 || BuildingUtils.GetEfficiency(efficiency) <= 0)
+                return false;
+            var prefab = EntityManager.GetComponentData<PrefabRef>(entity).m_Prefab;
+            return UpgradeUtils.TryGetCombinedComponent(EntityManager, entity, prefab, out data) && data.m_StorageCapacity > 0;
+        }
+
+        private int Occupancy(Entity site, int stored) =>
+            (int)System.Math.Min(int.MaxValue, (long)stored + EntityManager.GetBuffer<Patient>(site, true).Length);
+
+        private static int TransfersNeeded(int used, int capacity)
+        {
+            // Floor 95% of capacity so even a fractional free slot rounds up to a whole one.
+            int targetOccupancy = (int)(19L * capacity / 20);
+            return math.max(0, used - targetOccupancy);
+        }
+
+        private int IntakeRoom(Entity site, DeathcareFacilityData data)
+        {
+            if (data.m_LongTermStorage || data.m_ProcessingRate <= 0) return 0;
+            int stored = EntityManager.GetComponentData<DeathcareFacility>(site).m_LongTermStoredCount;
+            int room = data.m_StorageCapacity - Occupancy(site, stored);
+            return math.max(0, room - data.m_StorageCapacity / 2);
+        }
+
+        private bool HasSpareHearse(Entity site, DeathcareFacilityData data)
+        {
+            if (!EntityManager.HasBuffer<OwnedVehicle>(site) || !EntityManager.HasBuffer<ServiceDispatch>(site)) return false;
+            var pending = EntityManager.GetBuffer<ServiceDispatch>(site, true);
+            if (pending.Length > 0) return false;
+            var efficiency = EntityManager.GetBuffer<Efficiency>(site, true);
+            float effective = math.min(BuildingUtils.GetEfficiency(efficiency), BuildingUtils.GetImmediateEfficiency(efficiency));
+            int fleet = BuildingUtils.GetVehicleCapacity(effective, data.m_HearseCapacity);
+            var owned = EntityManager.GetBuffer<OwnedVehicle>(site, true);
+            int busy = 0;
+            for (int i = 0; i < owned.Length; i++)
+            {
+                var vehicle = owned[i].m_Vehicle;
+                if (EntityManager.HasComponent<Hearse>(vehicle) && !EntityManager.HasComponent<ParkedCar>(vehicle)
+                    && !EntityManager.HasComponent<Deleted>(vehicle)) busy++;
+            }
+            // A one-vehicle facility can work when idle. Larger fleets keep one vehicle for regular calls.
+            return fleet - busy > (fleet > 1 ? 1 : 0);
+        }
+
+        private void Dispatch(uint frame)
+        {
+            for (int i = failures.Count - 1; i >= 0; i--)
+                if (unchecked(frame - failures[i].Frame) >= RetryInterval) failures.RemoveAt(i);
+            cemeteryLoads.Clear();
+            crematoria.Clear();
+            using (var sites = facilities.ToEntityArray(Allocator.Temp))
+            {
+                foreach (var site in sites)
+                {
+                    if (IsReserved(site) || !TryFacility(site, out var data)) continue;
+                    if (data.m_LongTermStorage)
+                    {
+                        int stored = EntityManager.GetComponentData<DeathcareFacility>(site).m_LongTermStoredCount;
+                        if (stored <= 0) continue;
+                        int used = Occupancy(site, stored);
+                        int load = math.min(stored, TransfersNeeded(used, data.m_StorageCapacity));
+                        if (load > 0) cemeteryLoads.Add(site, load);
+                    }
+                    else if (data.m_ProcessingRate > 0)
+                        crematoria.Add((site, data, default, 0));
+                }
+            }
+            int readyCemeteries = cemeteryLoads.Count;
+            // Keep an active trip's place across scans. A zero load cannot request another vehicle.
+            foreach (var trip in trips)
+                if (trip.Cemetery != Entity.Null) cemeteryLoads[trip.Cemetery] = 0;
+            rotation.Refresh(cemeteryLoads);
+            if (readyCemeteries == 0) return;
+            for (int i = crematoria.Count - 1; i >= 0; i--)
+            {
+                var candidate = crematoria[i];
+                candidate.Room = IntakeRoom(candidate.Site, candidate.Data);
+                if (candidate.Room <= 0 || !HasSpareHearse(candidate.Site, candidate.Data))
+                {
+                    crematoria.RemoveAt(i);
+                    continue;
+                }
+                candidate.Position = EntityManager.GetComponentData<Game.Objects.Transform>(candidate.Site).m_Position;
+                crematoria[i] = candidate;
+            }
+            if (crematoria.Count == 0) return;
+            EntityManager.CompleteDependencyBeforeRO<ServiceDistrict>();
+            rotation.Dispatch(crematoria.Count, frame, TryDispatch);
+        }
+
+        private bool TryDispatch(Entity source, uint frame)
+        {
+            int load = cemeteryLoads[source];
+            if (load <= 0) return false;
+            int index = FindCrematorium(source);
+            if (index < 0) return false;
+            var destination = crematoria[index];
+            if (!SendHearse(source, destination.Site, math.min(load, destination.Room), frame)) return false;
+            crematoria.RemoveAt(index);
+            return true;
+        }
+
+        private bool IsReserved(Entity site)
+        {
+            foreach (var trip in trips)
+                if (trip.Cemetery == site || trip.Crematorium == site) return true;
+            return false;
+        }
+
+        private int FindCrematorium(Entity source)
+        {
+            int best = -1;
+            float bestDistance = float.MaxValue;
+            float3 position = EntityManager.GetComponentData<Game.Objects.Transform>(source).m_Position;
+            var districts = GetBufferLookup<ServiceDistrict>(true);
+            Entity district = EntityManager.HasComponent<CurrentDistrict>(source)
+                ? EntityManager.GetComponentData<CurrentDistrict>(source).m_District : Entity.Null;
+            for (int i = 0; i < crematoria.Count; i++)
+            {
+                var destination = crematoria[i];
+                if (!AreaUtils.CheckServiceDistrict(district, destination.Site, districts)) continue;
+                bool failed = false;
+                foreach (var pair in failures)
+                    if (pair.Cemetery == source && pair.Crematorium == destination.Site) { failed = true; break; }
+                if (failed) continue;
+                float distance = math.distancesq(position, destination.Position);
+                if (distance < bestDistance) { best = i; bestDistance = distance; }
+            }
+            return best;
+        }
+
+        private bool SendHearse(Entity source, Entity home, int excess, uint frame)
+        {
+            Random random = RandomSeed.Next().GetRandom(home.Index);
+            JobHandle ready = default;
+            selector.PreUpdate(this, configuration, vehiclePrefabs, Allocator.TempJob, out ready);
+            Entity prefab;
+            try
+            {
+                ready.Complete();
+                prefab = selector.SelectVehicle(ref random, HealthcareRequestType.Hearse, RoadTypes.Car);
+            }
+            finally { selector.PostUpdate(ready); }
+            if (prefab == Entity.Null) return false;
+            int load = math.min(math.min(MaxLoad, excess), EntityManager.GetComponentData<HearseData>(prefab).m_CorpseCapacity);
+            if (load <= 0) return false;
+            var transform = EntityManager.GetComponentData<Game.Objects.Transform>(home);
+            var vehicle = EntityManager.CreateEntity(EntityManager.GetComponentData<ObjectData>(prefab).m_Archetype);
+            EntityManager.SetComponentData(vehicle, transform);
+            EntityManager.SetComponentData(vehicle, new PrefabRef(prefab));
+            EntityManager.SetComponentData(vehicle, new PseudoRandomSeed(ref random));
+            EntityManager.AddComponentData(vehicle, new TripSource(home));
+            EntityManager.AddComponent<Unspawned>(vehicle);
+            EntityManager.AddComponentData(vehicle, new Owner(home));
+            EntityManager.SetComponentData(vehicle, new Hearse(Entity.Null, 0));
+            EntityManager.SetComponentData(vehicle, new Target(source));
+            EntityManager.SetComponentData(vehicle, new PathOwner(PathFlags.Obsolete));
+            trips.Add(new Trip { Cemetery = source, Crematorium = home, Vehicle = vehicle, Capacity = load, Start = frame });
+            Debug.Log($"[CemeteryTransfers] Dispatched {vehicle} from {home} to {source}.");
+            return true;
+        }
+
+        private bool AdvanceTrip(Trip trip, int index, uint frame)
+        {
+            var vehicle = trip.Vehicle;
+            if (!EntityManager.Exists(vehicle) || !movingHearses.MatchesIgnoreFilter(vehicle) ||
+                EntityManager.GetComponentData<Owner>(vehicle).m_Owner != trip.Crematorium)
+                return Fail(trip, frame);
+            var path = EntityManager.GetComponentData<PathOwner>(vehicle);
+            var target = EntityManager.GetComponentData<Target>(vehicle);
+            var hearse = EntityManager.GetComponentData<Hearse>(vehicle);
+            bool returning = trip.Cargo > 0;
+            if (target.m_Target != (returning ? trip.Crematorium : trip.Cemetery) || VehicleUtils.PathfindFailed(path))
+                return Fail(trip, frame);
+            if (returning && (hearse.m_State & HearseFlags.Transporting) == 0)
+            {
+                // The base AI made its normal turn home on the preceding tick. Keep it reserved in transit.
+                hearse.m_State |= HearseFlags.Transporting;
+                EntityManager.SetComponentData(vehicle, hearse);
+            }
+            if (frame - trip.Start >= TripTimeout)
+            {
+                if (!returning) ReturnHome(trip, ref path, ref target, ref hearse);
+                return Fail(trip, frame);
+            }
+            if ((path.m_State & (PathFlags.Pending | PathFlags.Obsolete | PathFlags.Updated)) != 0 ||
+                EntityManager.HasComponent<Unspawned>(vehicle)) return false;
+            var lane = EntityManager.GetComponentData<CarCurrentLane>(vehicle);
+            if (!VehicleUtils.PathEndReached(lane) && !VehicleUtils.ParkingSpaceReached(lane, path)) return false;
+            int load = 0;
+            if (TryFacility(trip.Cemetery, out var source) && source.m_LongTermStorage &&
+                TryFacility(trip.Crematorium, out var destination))
+            {
+                int stored = EntityManager.GetComponentData<DeathcareFacility>(trip.Cemetery).m_LongTermStoredCount;
+                int excess = TransfersNeeded(Occupancy(trip.Cemetery, stored), source.m_StorageCapacity);
+                load = math.min(math.min(stored, excess), math.min(IntakeRoom(trip.Crematorium, destination),
+                    returning ? trip.Cargo : trip.Capacity));
+            }
+            if (!returning)
+            {
+                trip.Cargo = load;
+                // The native pickup tick sees the end of this same path and sends the empty vehicle home.
+                if (load == 0) return true;
+                trips[index] = trip;
+                Debug.Log($"[CemeteryTransfers] Collected {load} at {trip.Cemetery} with {vehicle}.");
+                return false;
+            }
+            if (load > 0)
+            {
+                // A burial is only a counter in the base game. Commit both sides together on arrival.
+                var cemetery = EntityManager.GetComponentData<DeathcareFacility>(trip.Cemetery);
+                var crematorium = EntityManager.GetComponentData<DeathcareFacility>(trip.Crematorium);
+                cemetery.m_LongTermStoredCount -= load;
+                crematorium.m_LongTermStoredCount += load;
+                EntityManager.SetComponentData(trip.Cemetery, cemetery);
+                EntityManager.SetComponentData(trip.Crematorium, crematorium);
+                Debug.Log($"[CemeteryTransfers] Delivered {load} with {vehicle}. Cemetery {trip.Cemetery} now {cemetery.m_LongTermStoredCount}, crematorium {trip.Crematorium} queue {crematorium.m_LongTermStoredCount}.");
+            }
+            return true;
+        }
+
+        private void ReturnHome(Trip trip, ref PathOwner path, ref Target target, ref Hearse hearse)
+        {
+            hearse.m_State = (hearse.m_State & HearseFlags.Disabled) | HearseFlags.Returning;
+            VehicleUtils.SetTarget(ref path, ref target, trip.Crematorium);
+            EntityManager.SetComponentData(trip.Vehicle, hearse);
+            EntityManager.SetComponentData(trip.Vehicle, path);
+            EntityManager.SetComponentData(trip.Vehicle, target);
+        }
+
+        private bool Fail(Trip trip, uint frame)
+        {
+            failures.Add(new FailedPair { Cemetery = trip.Cemetery, Crematorium = trip.Crematorium, Frame = frame });
+            Debug.Log($"[CemeteryTransfers] Closed incomplete trip {trip.Vehicle} without changing storage.");
+            return true;
+        }
+
+        public void SetDefaults(Context context)
+        {
+            trips.Clear();
+            failures.Clear();
+            rotation.Clear();
+            scanned = false;
+        }
+
+        public void Serialize<TWriter>(TWriter writer) where TWriter : IWriter
+        {
+            // Version 1.0 stored a list of full cemeteries before the active trips.
+            writer.Write(-2); // 1.2 appended route retry times; 1.3 also stores the dispatch order.
+            writer.Write(trips.Count);
+            foreach (var trip in trips)
+            {
+                writer.Write(trip.Cemetery); writer.Write(trip.Crematorium); writer.Write(trip.Vehicle);
+                writer.Write(trip.Start); writer.Write(trip.Capacity); writer.Write(trip.Cargo);
+            }
+            writer.Write(failures.Count);
+            foreach (var pair in failures)
+            {
+                writer.Write(pair.Cemetery); writer.Write(pair.Crematorium); writer.Write(pair.Frame);
+            }
+            writer.Write(rotation.Order.Count);
+            foreach (var cemetery in rotation.Order) writer.Write(cemetery);
+        }
+
+        public void Deserialize<TReader>(TReader reader) where TReader : IReader
+        {
+            SetDefaults(default);
+            reader.Read(out int legacySiteCount);
+            for (int i = 0; i < legacySiteCount; i++) reader.Read(out Entity _);
+            reader.Read(out int count);
+            for (int i = 0; i < count; i++)
+            {
+                Trip trip = default;
+                reader.Read(out trip.Cemetery); reader.Read(out trip.Crematorium); reader.Read(out trip.Vehicle);
+                reader.Read(out trip.Start); reader.Read(out trip.Capacity); reader.Read(out trip.Cargo);
+                trips.Add(trip);
+            }
+            if (legacySiteCount >= 0) return;
+            reader.Read(out int failureCount);
+            for (int i = 0; i < failureCount; i++)
+            {
+                FailedPair pair = default;
+                reader.Read(out pair.Cemetery); reader.Read(out pair.Crematorium); reader.Read(out pair.Frame);
+                if (pair.Cemetery != Entity.Null && pair.Crematorium != Entity.Null) failures.Add(pair);
+            }
+            if (legacySiteCount > -2) return;
+            reader.Read(out int waitingCount);
+            for (int i = 0; i < waitingCount; i++)
+            {
+                reader.Read(out Entity cemetery);
+                rotation.Enqueue(cemetery);
+            }
+        }
+    }
+}
