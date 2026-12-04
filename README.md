@@ -4,6 +4,12 @@
 
 CemeteryTransfers dispatches a hearse from a nearby eligible crematorium when a cemetery has less than 5% of its capacity free. The mod runs automatically while your Cities: Skylines II city is playing and has no settings panel.
 
+## Install and watch a transfer
+
+Add Cemetery Transfers to your active Paradox Mods playset and load a new or existing city. The published Windows package runs on its own. Use one copy of the mod in a playset. [Paradox Mods](https://mods.paradoxplaza.com/mods/170616/Windows)
+
+For example, a 1,000-space cemetery with 953 occupied spaces needs to move three bodies to reach its target. Let the simulation run with an eligible crematorium and a hearse able to carry three. The cemetery's count changes when the vehicle returns to the crematorium. If occupancy stays otherwise unchanged, that trip brings the cemetery to 950 and ends further transfers.
+
 ## How transfers work
 
 - A cemetery becomes eligible at the next dispatch check when less than 5% of its capacity is free. Transfers stop once at least 5% is free. A cemetery with 1,000 spaces qualifies at 49 free spaces and stops at 50. The calculation uses the updated capacity after a facility upgrade.
@@ -12,6 +18,13 @@ CemeteryTransfers dispatches a hearse from a nearby eligible crematorium when a 
 - The hearse visits the cemetery and returns to the crematorium. The two facilities' storage counts change together when the hearse returns. The crematorium then processes the bodies at its normal rate. If the vehicle disappears or the route fails, the cemetery retains the bodies and the mod can try a different crematorium.
 - At least half of the crematorium's capacity is reserved for ordinary calls. A facility with 101 spaces and 49 occupied can accept one body from a cemetery, leaving 51 spaces for ordinary calls. A facility with an ordinary dispatch pending receives no transfer assignment. A fleet of two or more keeps one hearse available for ordinary calls.
 - A failed route between the same cemetery and crematorium can be retried after three in-game hours. The queue order, active trips, and retry times are saved with the city. Reloading preserves the wait for that route so another crematorium can be tried first.
+
+## Compatibility, saves and troubleshooting
+
+- The release targets Windows game version 1.7.0f1. Civic Service Traffic handles citizen requests for hearses. A transfer is a separate trip between facilities and does not create a citizen request in its panel. Another mod that changes deathcare storage, hearse ownership, or vehicle targets can affect a trip. A comparison with only Cemetery Transfers enabled can help isolate the symptom.
+- If a full cemetery gets no hearse, first check that both buildings are active, have positive efficiency, and are connected to a road. Check the crematorium's service district, ordinary dispatch queue, free storage, and spare fleet. The mod ranks eligible crematoria by straight-line distance, then the vehicle must find an actual road route.
+- The game's `Player.log` records `[CemeteryTransfers] Dispatched`, `Collected`, and `Delivered`. A `Closed incomplete trip` entry means the trip ended before the storage counts changed. Dispatch checks run every 2,048 simulation ticks.
+- To remove the mod, let dispatched hearses return and keep a separate save. Disable the mod in the playset and restart the game, or close the game and remove its folder for a manual installation. Completed deliveries are already recorded in the facilities' normal storage. In-progress trips, the queue order, and retry times belong to the mod. Keep the original save to resume them later.
 
 ## Build, verify and install locally
 
