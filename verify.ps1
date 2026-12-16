@@ -61,7 +61,35 @@ try {
     if (!($facilityIntake.Body.Instructions | Where-Object { $_.Operand.Name -eq 'TransferIntakeRoom' })) {
         throw 'Facility intake bypasses the tested reserve calculation.'
     }
+    foreach ($name in 'FindCrematorium','AdvanceTrip') {
+        $caller = $type.Methods | Where-Object Name -eq $name
+        if (!($caller.Body.Instructions | Where-Object { $_.Operand.Name -eq 'CheckServiceDistrict' })) {
+            throw "$name must check the current service district."
+        }
+    }
+    $advance = ($type.Methods | Where-Object Name -eq 'AdvanceTrip').Body.Instructions
+    if (!($advance | Where-Object { $_.Operand.Name -eq 'IsTransferVehicle' })) {
+        throw 'Active trip bypasses the native dispatch guard.'
+    }
 } finally { $module.Dispose() }
+
+$guard = $system.GetMethod('IsTransferVehicle', [Reflection.BindingFlags]'Static,NonPublic').CreateDelegate([Func[Game.Vehicles.Hearse,bool,int,bool]])
+$hearse = [Game.Vehicles.Hearse]::new([Unity.Entities.Entity]::Null,0)
+$returning = [Game.Vehicles.HearseFlags]::Returning
+$transporting = [Game.Vehicles.HearseFlags]::Transporting
+if (!$guard.Invoke($hearse,$false,0) -or $guard.Invoke($hearse,$true,0) -or $guard.Invoke($hearse,$false,1)) {
+    throw 'Outbound transfer must be free of native dispatches.'
+}
+foreach ($state in @($returning, ($returning -bor $transporting))) {
+    $hearse.m_State = $state
+    if (!$guard.Invoke($hearse,$true,0) -or $guard.Invoke($hearse,$true,1) -or $guard.Invoke($hearse,$false,0)) {
+        throw 'A returning transfer must not consume a new dispatch.'
+    }
+    foreach ($flag in 'Dispatched','AtTarget','Disembarking','Disabled') {
+        $hearse.m_State = $state -bor [Game.Vehicles.HearseFlags]$flag
+        if ($guard.Invoke($hearse,$true,0)) { throw "A native $flag task must take precedence." }
+    }
+}
 
 # Feed each previously shipped layout through the release DLL using the game's actual reader
 # and writer interfaces. Entity tokens are distinct so a swapped source, vehicle or home fails.
@@ -91,6 +119,9 @@ $homeSite = [Unity.Entities.Entity]::new()
 $homeSite.Index = 2
 $vehicle = [Unity.Entities.Entity]::new()
 $vehicle.Index = 3
+$hearse.m_State = $returning
+$hearse.m_TargetCorpse = $source
+if ($guard.Invoke($hearse,$true,0)) { throw 'Vehicle with a patient must be left to the native AI.' }
 $trip = @(1,$source,$homeSite,$vehicle,[uint32]1250,2,1)
 $cooldown = @(1,$source,$homeSite,[uint32]2000)
 function Assert-Save($inputValues, $expectedValues) {
@@ -111,6 +142,28 @@ Assert-Save (@(0) + $trip) (@(-2) + $trip + @(0,0))
 Assert-Save (@(-1) + $trip + $cooldown) (@(-2) + $trip + $cooldown + @(0))
 $order = @(2,$vehicle,$source)
 Assert-Save (@(-2) + $trip + $cooldown + $order) (@(-2) + $trip + $cooldown + $order)
+$otherSource = [Unity.Entities.Entity]::new()
+$otherSource.Index = 4
+$otherHome = [Unity.Entities.Entity]::new()
+$otherHome.Index = 5
+$otherVehicle = [Unity.Entities.Entity]::new()
+$otherVehicle.Index = 6
+foreach ($bad in @(
+    @([Unity.Entities.Entity]::Null,$homeSite,$vehicle,[uint32]1250,2,1),
+    @($source,$homeSite,$vehicle,[uint32]1250,1,2),
+    @($source,$homeSite,$vehicle,[uint32]1250,5,1),
+    @($source,$homeSite,$vehicle,[uint32]1250,2,-1)
+)) {
+    Assert-Save (@(-2,2) + $bad + $trip[1..6] + $cooldown + $order) (@(-2) + $trip + $cooldown + $order)
+}
+foreach ($conflict in @(
+    @($source,$otherHome,$otherVehicle), @($otherSource,$homeSite,$otherVehicle), @($otherSource,$otherHome,$vehicle)
+)) {
+    Assert-Save (@(-2,2) + $trip[1..6] + $conflict + $trip[4..6] + $cooldown + $order) (@(-2) + $trip + $cooldown + $order)
+}
+$twoTrips = @(-2,2) + $trip[1..6] + @($otherSource,$otherHome,$otherVehicle) + $trip[4..6] + $cooldown + $order
+Assert-Save $twoTrips $twoTrips
+Write-Output 'Passed reassignment, district integration, invalid and duplicate trip rejection, and independent trip checks.'
 # Removed entities may be deserialized as null. Repeated or null queue members must not take turns.
 Assert-Save (@(-2) + $trip + $cooldown + @(4,$vehicle,[Unity.Entities.Entity]::Null,$vehicle,$source)) (@(-2) + $trip + $cooldown + $order)
 

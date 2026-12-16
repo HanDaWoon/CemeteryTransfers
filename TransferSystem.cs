@@ -66,7 +66,8 @@ namespace CemeteryTransfers
             movingHearses = GetEntityQuery(new EntityQueryDesc {
                 All = new[] { ComponentType.ReadOnly<CarCurrentLane>(), ComponentType.ReadOnly<Hearse>(),
                     ComponentType.ReadOnly<PathOwner>(), ComponentType.ReadOnly<Target>(), ComponentType.ReadOnly<Owner>() },
-                None = new[] { ComponentType.ReadOnly<Deleted>() }
+                None = new[] { ComponentType.ReadOnly<Deleted>(), ComponentType.ReadOnly<Temp>(),
+                    ComponentType.ReadOnly<OutOfControl>() }
             });
             facilities = GetEntityQuery(new EntityQueryDesc {
                 All = new[] { ComponentType.ReadOnly<Building>(), ComponentType.ReadWrite<DeathcareFacility>(),
@@ -213,14 +214,17 @@ namespace CemeteryTransfers
             return false;
         }
 
+        private Entity DistrictOf(Entity source) =>
+            EntityManager.HasComponent<CurrentDistrict>(source)
+                ? EntityManager.GetComponentData<CurrentDistrict>(source).m_District : Entity.Null;
+
         private int FindCrematorium(Entity source)
         {
             int best = -1;
             float bestDistance = float.MaxValue;
             float3 position = EntityManager.GetComponentData<Game.Objects.Transform>(source).m_Position;
             var districts = GetBufferLookup<ServiceDistrict>(true);
-            Entity district = EntityManager.HasComponent<CurrentDistrict>(source)
-                ? EntityManager.GetComponentData<CurrentDistrict>(source).m_District : Entity.Null;
+            Entity district = DistrictOf(source);
             for (int i = 0; i < crematoria.Count; i++)
             {
                 var destination = crematoria[i];
@@ -266,6 +270,17 @@ namespace CemeteryTransfers
             return true;
         }
 
+        // The native AI clears ServiceDispatch while Transporting. Never set that flag on a
+        // vehicle that has been reassigned, even if its new target happens to be the same site.
+        private static bool IsTransferVehicle(Hearse hearse, bool returning, int dispatchCount)
+        {
+            const HearseFlags active = HearseFlags.Dispatched | HearseFlags.AtTarget | HearseFlags.Disembarking | HearseFlags.Disabled;
+            return dispatchCount == 0 && hearse.m_TargetCorpse == Entity.Null &&
+                (hearse.m_State & active) == 0 &&
+                ((hearse.m_State & HearseFlags.Returning) != 0) == returning &&
+                (returning || (hearse.m_State & HearseFlags.Transporting) == 0);
+        }
+
         private bool AdvanceTrip(Trip trip, int index, uint frame)
         {
             var vehicle = trip.Vehicle;
@@ -276,26 +291,31 @@ namespace CemeteryTransfers
             var target = EntityManager.GetComponentData<Target>(vehicle);
             var hearse = EntityManager.GetComponentData<Hearse>(vehicle);
             bool returning = trip.Cargo > 0;
-            if (target.m_Target != (returning ? trip.Crematorium : trip.Cemetery) || VehicleUtils.PathfindFailed(path))
+            if (target.m_Target != (returning ? trip.Crematorium : trip.Cemetery) || VehicleUtils.PathfindFailed(path) ||
+                !EntityManager.HasBuffer<ServiceDispatch>(vehicle) ||
+                !IsTransferVehicle(hearse, returning, EntityManager.GetBuffer<ServiceDispatch>(vehicle, true).Length))
                 return Fail(trip, frame);
+            if (frame - trip.Start >= TripTimeout)
+            {
+                if (!returning) ReturnHome(trip, ref path, ref target, ref hearse);
+                return Fail(trip, frame);
+            }
             if (returning && (hearse.m_State & HearseFlags.Transporting) == 0)
             {
                 // The base AI made its normal turn home on the preceding tick. Keep it reserved in transit.
                 hearse.m_State |= HearseFlags.Transporting;
                 EntityManager.SetComponentData(vehicle, hearse);
             }
-            if (frame - trip.Start >= TripTimeout)
-            {
-                if (!returning) ReturnHome(trip, ref path, ref target, ref hearse);
-                return Fail(trip, frame);
-            }
             if ((path.m_State & (PathFlags.Pending | PathFlags.Obsolete | PathFlags.Updated)) != 0 ||
                 EntityManager.HasComponent<Unspawned>(vehicle)) return false;
             var lane = EntityManager.GetComponentData<CarCurrentLane>(vehicle);
             if (!VehicleUtils.PathEndReached(lane) && !VehicleUtils.ParkingSpaceReached(lane, path)) return false;
             int load = 0;
+            // District assignments may change on either leg, including after loading a save.
+            EntityManager.CompleteDependencyBeforeRO<ServiceDistrict>();
             if (TryFacility(trip.Cemetery, out var source) && source.m_LongTermStorage &&
-                TryFacility(trip.Crematorium, out var destination))
+                TryFacility(trip.Crematorium, out var destination) &&
+                AreaUtils.CheckServiceDistrict(DistrictOf(trip.Cemetery), trip.Crematorium, GetBufferLookup<ServiceDistrict>(true)))
             {
                 int stored = EntityManager.GetComponentData<DeathcareFacility>(trip.Cemetery).m_LongTermStoredCount;
                 int excess = TransfersNeeded(Occupancy(trip.Cemetery, stored), source.m_StorageCapacity);
@@ -374,11 +394,21 @@ namespace CemeteryTransfers
             reader.Read(out int legacySiteCount);
             for (int i = 0; i < legacySiteCount; i++) reader.Read(out Entity _);
             reader.Read(out int count);
+            var reserved = new HashSet<Entity>();
             for (int i = 0; i < count; i++)
             {
                 Trip trip = default;
                 reader.Read(out trip.Cemetery); reader.Read(out trip.Crematorium); reader.Read(out trip.Vehicle);
                 reader.Read(out trip.Start); reader.Read(out trip.Capacity); reader.Read(out trip.Cargo);
+                // Deserialization can map removed entities to null. Ignore an invalid or
+                // duplicate reservation without touching the vehicle or either storage counter.
+                if (trip.Cemetery == Entity.Null || trip.Crematorium == Entity.Null || trip.Vehicle == Entity.Null ||
+                    trip.Cemetery == trip.Crematorium || trip.Vehicle == trip.Cemetery || trip.Vehicle == trip.Crematorium ||
+                    trip.Capacity < 1 || trip.Capacity > MaxLoad || trip.Cargo < 0 || trip.Cargo > trip.Capacity ||
+                    reserved.Contains(trip.Cemetery) || reserved.Contains(trip.Crematorium) || reserved.Contains(trip.Vehicle)) continue;
+                reserved.Add(trip.Cemetery);
+                reserved.Add(trip.Crematorium);
+                reserved.Add(trip.Vehicle);
                 trips.Add(trip);
             }
             if (legacySiteCount >= 0) return;
