@@ -4,6 +4,10 @@
 
 CemeteryTransfers dispatches a hearse from a nearby eligible crematorium when a cemetery has less than 5% of its capacity free. The mod runs automatically while your Cities: Skylines II city is playing and has no settings panel.
 
+## 1.3.3
+
+Incomplete trip logs now identify the reason, direction, cemetery and crematorium. Each dispatch pass indexes the pairs on cooldown once. The save format and retry interval are unchanged.
+
 ## 1.3.2
 
 The mod checks district coverage again at pickup and delivery. If the hearse receives a regular call, the transfer stops without changing either facility’s stored count. Invalid or duplicate trip reservations are skipped on load.

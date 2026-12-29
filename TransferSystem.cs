@@ -36,6 +36,7 @@ namespace CemeteryTransfers
         private CityConfigurationSystem configuration;
         private readonly List<Trip> trips = new List<Trip>();
         private readonly List<FailedPair> failures = new List<FailedPair>();
+        private readonly HashSet<(Entity Cemetery, Entity Crematorium)> onCooldown = new HashSet<(Entity, Entity)>();
         private readonly Dictionary<Entity, int> cemeteryLoads = new Dictionary<Entity, int>();
         private readonly DispatchRotation rotation = new DispatchRotation();
         private readonly List<(Entity Site, DeathcareFacilityData Data, float3 Position, int Room)> crematoria =
@@ -149,10 +150,26 @@ namespace CemeteryTransfers
             return fleet - busy > (fleet > 1 ? 1 : 0);
         }
 
+        private void RefreshCooldowns(uint frame)
+        {
+            // Keep the original save layout and order. Index the current
+            // cooldowns once for all cemetery/crematorium comparisons.
+            onCooldown.Clear();
+            int kept = 0;
+            for (int i = 0; i < failures.Count; i++)
+            {
+                var pair = failures[i];
+                if (unchecked(frame - pair.Frame) >= RetryInterval) continue;
+                if (i != kept) failures[kept] = pair;
+                kept++;
+                onCooldown.Add((pair.Cemetery, pair.Crematorium));
+            }
+            if (kept < failures.Count) failures.RemoveRange(kept, failures.Count - kept);
+        }
+
         private void Dispatch(uint frame)
         {
-            for (int i = failures.Count - 1; i >= 0; i--)
-                if (unchecked(frame - failures[i].Frame) >= RetryInterval) failures.RemoveAt(i);
+            RefreshCooldowns(frame);
             cemeteryLoads.Clear();
             crematoria.Clear();
             using (var sites = facilities.ToEntityArray(Allocator.Temp))
@@ -229,10 +246,7 @@ namespace CemeteryTransfers
             {
                 var destination = crematoria[i];
                 if (!AreaUtils.CheckServiceDistrict(district, destination.Site, districts)) continue;
-                bool failed = false;
-                foreach (var pair in failures)
-                    if (pair.Cemetery == source && pair.Crematorium == destination.Site) { failed = true; break; }
-                if (failed) continue;
+                if (onCooldown.Count != 0 && onCooldown.Contains((source, destination.Site))) continue;
                 float distance = math.distancesq(position, destination.Position);
                 if (distance < bestDistance) { best = i; bestDistance = distance; }
             }
@@ -284,21 +298,26 @@ namespace CemeteryTransfers
         private bool AdvanceTrip(Trip trip, int index, uint frame)
         {
             var vehicle = trip.Vehicle;
-            if (!EntityManager.Exists(vehicle) || !movingHearses.MatchesIgnoreFilter(vehicle) ||
-                EntityManager.GetComponentData<Owner>(vehicle).m_Owner != trip.Crematorium)
-                return Fail(trip, frame);
+            if (!EntityManager.Exists(vehicle) || !movingHearses.MatchesIgnoreFilter(vehicle))
+                return Fail(trip, frame, "vehicle unavailable");
+            if (EntityManager.GetComponentData<Owner>(vehicle).m_Owner != trip.Crematorium)
+                return Fail(trip, frame, "vehicle owner changed");
             var path = EntityManager.GetComponentData<PathOwner>(vehicle);
             var target = EntityManager.GetComponentData<Target>(vehicle);
             var hearse = EntityManager.GetComponentData<Hearse>(vehicle);
             bool returning = trip.Cargo > 0;
-            if (target.m_Target != (returning ? trip.Crematorium : trip.Cemetery) || VehicleUtils.PathfindFailed(path) ||
-                !EntityManager.HasBuffer<ServiceDispatch>(vehicle) ||
-                !IsTransferVehicle(hearse, returning, EntityManager.GetBuffer<ServiceDispatch>(vehicle, true).Length))
-                return Fail(trip, frame);
+            if (VehicleUtils.PathfindFailed(path)) return Fail(trip, frame, "pathfinding failed");
+            if (target.m_Target != (returning ? trip.Crematorium : trip.Cemetery))
+                return Fail(trip, frame, "vehicle target changed");
+            if (!EntityManager.HasBuffer<ServiceDispatch>(vehicle))
+                return Fail(trip, frame, "dispatch buffer unavailable");
+            int dispatches = EntityManager.GetBuffer<ServiceDispatch>(vehicle, true).Length;
+            if (!IsTransferVehicle(hearse, returning, dispatches))
+                return Fail(trip, frame, dispatches != 0 ? "native dispatch" : "hearse state changed");
             if (frame - trip.Start >= TripTimeout)
             {
                 if (!returning) ReturnHome(trip, ref path, ref target, ref hearse);
-                return Fail(trip, frame);
+                return Fail(trip, frame, "trip timed out");
             }
             if (returning && (hearse.m_State & HearseFlags.Transporting) == 0)
             {
@@ -354,10 +373,11 @@ namespace CemeteryTransfers
             EntityManager.SetComponentData(trip.Vehicle, target);
         }
 
-        private bool Fail(Trip trip, uint frame)
+        private bool Fail(Trip trip, uint frame, string reason)
         {
             failures.Add(new FailedPair { Cemetery = trip.Cemetery, Crematorium = trip.Crematorium, Frame = frame });
-            Debug.Log($"[CemeteryTransfers] Closed incomplete trip {trip.Vehicle} without changing storage.");
+            Debug.Log($"[CemeteryTransfers] Closed incomplete trip {trip.Vehicle} without changing storage. " +
+                $"Reason={reason}, leg={(trip.Cargo > 0 ? "return" : "outbound")}, cemetery={trip.Cemetery}, crematorium={trip.Crematorium}.");
             return true;
         }
 
@@ -365,6 +385,7 @@ namespace CemeteryTransfers
         {
             trips.Clear();
             failures.Clear();
+            onCooldown.Clear();
             rotation.Clear();
             scanned = false;
         }

@@ -5,6 +5,13 @@ $dll = Join-Path $PSScriptRoot 'dist/CemeteryTransfers/CemeteryTransfers.dll'
 $null = [Reflection.Assembly]::LoadFrom((Join-Path $managed 'Game.dll'))
 $mod = [Reflection.Assembly]::LoadFrom($dll)
 $system = $mod.GetType('CemeteryTransfers.TransferSystem', $true)
+$phase = [Game.SystemUpdatePhase]::GameSimulation
+$nativeAI = [Activator]::CreateInstance([Game.Simulation.HearseAISystem])
+$transferAI = [Activator]::CreateInstance($system)
+if ($transferAI.GetUpdateInterval($phase) -ne $nativeAI.GetUpdateInterval($phase) -or
+    $transferAI.GetUpdateOffset($phase) -ne $nativeAI.GetUpdateOffset($phase)) {
+    throw 'The transfer check must run on the same tick as the installed hearse AI.'
+}
 $method = $system.GetMethod('TransfersNeeded', [Reflection.BindingFlags]'Static,NonPublic')
 if (!$method) { throw 'Built DLL is missing TransfersNeeded. Rebuild with build.ps1.' }
 $needed = $method.CreateDelegate([Func[int,int,int]])
@@ -46,6 +53,15 @@ $null = [Reflection.Assembly]::LoadFrom((Join-Path $managed 'Colossal.Mono.Cecil
 $module = [Colossal.Mono.Cecil.ModuleDefinition]::ReadModule($dll)
 try {
     $type = $module.GetType($system.FullName)
+    $schedule = ($module.GetType('CemeteryTransfers.Mod').Methods | Where-Object Name -eq 'OnLoad').Body.Instructions
+    if (!($schedule | Where-Object { $_.Operand.Name -eq 'UpdateBefore' -and
+        ($_.Operand.GenericArguments.FullName -join ',') -eq 'CemeteryTransfers.TransferSystem,Game.Simulation.HearseAISystem' })) {
+        throw 'Transfers must be checked before the native hearse tick.'
+    }
+    $dispatchCalls = ($type.Methods | Where-Object Name -eq 'Dispatch').Body.Instructions.Operand.Name
+    $searchCalls = ($type.Methods | Where-Object Name -eq 'FindCrematorium').Body.Instructions.Operand.Name
+    if ($dispatchCalls -notcontains 'RefreshCooldowns' -or $searchCalls -notcontains 'onCooldown' -or
+        $searchCalls -contains 'failures') { throw 'Dispatch must look up current cooldowns in the per-pass index.' }
     foreach ($name in 'Dispatch','AdvanceTrip') {
         $caller = $type.Methods | Where-Object Name -eq $name
         $callsPolicy = $caller.Body.Instructions | Where-Object {
@@ -169,6 +185,34 @@ Assert-Save (@(-2) + $trip + $cooldown + @(4,$vehicle,[Unity.Entities.Entity]::N
 
 $rotation = $mod.GetType('CemeteryTransfers.DispatchRotation', $true)
 $flags = [Reflection.BindingFlags]'Instance,NonPublic'
+# Expire the first and third records at the boundary, including a frame
+# rollover. The remaining two must keep their exact facility IDs and order.
+$retry = $system.GetField('RetryInterval',[Reflection.BindingFlags]'Static,NonPublic').GetRawConstantValue()
+if ($retry -ne [Game.Simulation.TimeSystem]::kTicksPerDay / 8) { throw 'The retry delay changed.' }
+$expired = [uint32]([uint32]::MaxValue - ($retry - 2))
+$current = [uint32]($expired + 1)
+$cooldownSave = @(-2,0,4,$source,$homeSite,$expired,$source,$otherHome,$current,
+    $otherSource,$otherHome,$expired,$otherSource,$homeSite,[uint32]0,0)
+$reader = [Reflection.DispatchProxy]::Create($readerType,[CemeterySaveStream])
+foreach ($token in $cooldownSave) { $reader.Values.Enqueue($token) }
+$transfer = [Activator]::CreateInstance($system)
+$read.Invoke($transfer,[object[]]@($reader))
+$cooldownIndex = $system.GetField('onCooldown',$flags).GetValue($transfer)
+$refreshCooldown = $system.GetMethod('RefreshCooldowns',$flags)
+$refreshCooldown.Invoke($transfer,[object[]]@([uint32]1))
+if ($cooldownIndex.Count -ne 2 -or !$cooldownIndex.Contains([ValueTuple]::Create($source,$otherHome)) -or
+    !$cooldownIndex.Contains([ValueTuple]::Create($otherSource,$homeSite))) { throw 'Cooldown index mixed up active facility pairs.' }
+$writer = [Reflection.DispatchProxy]::Create($writerType,[CemeterySaveStream])
+$write.Invoke($transfer,[object[]]@($writer))
+foreach ($token in @(-2,0,2,$source,$otherHome,$current,$otherSource,$homeSite,[uint32]0,0)) {
+    if (!$writer.Values.Dequeue().Equals($token)) { throw 'Compacting expired cooldowns changed the saved entries.' }
+}
+if ($writer.Values.Count) { throw 'Unexpected data remained after cooldown compaction.' }
+$refreshCooldown.Invoke($transfer,[object[]]@([uint32]2))
+if ($cooldownIndex.Count -ne 1) { throw 'Pair did not expire on the expected tick.' }
+$refreshCooldown.Invoke($transfer,[object[]]@([uint32]$retry))
+if ($cooldownIndex.Count) { throw 'Expired cooldowns remain in the index.' }
+Write-Output 'Passed native hearse timing and retry index checks, including the exact deadline and tick rollover.'
 $orderField = $rotation.GetField('Order', $flags)
 $transfer = [Activator]::CreateInstance($system)
 $queue = $system.GetField('rotation',$flags).GetValue($transfer)
