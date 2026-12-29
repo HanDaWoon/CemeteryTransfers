@@ -24,6 +24,14 @@ using Random = Unity.Mathematics.Random;
 
 namespace CemeteryTransfers
 {
+    internal struct CemeteryStatus
+    {
+        internal int Capacity, Used, Stored, Needed, Load, RetryMinutes;
+        internal Entity Crematorium, Vehicle, RetryCrematorium;
+        internal string State, Failure;
+        internal bool FailedReturning;
+    }
+
     public sealed partial class TransferSystem : GameSystemBase, IDefaultSerializable
     {
         private const uint DispatchInterval = 2048;
@@ -38,6 +46,9 @@ namespace CemeteryTransfers
         private readonly List<FailedPair> failures = new List<FailedPair>();
         private readonly HashSet<(Entity Cemetery, Entity Crematorium)> onCooldown = new HashSet<(Entity, Entity)>();
         private readonly Dictionary<Entity, int> cemeteryLoads = new Dictionary<Entity, int>();
+        // The last dispatch result is informational only. No saved queue data changes.
+        private readonly Dictionary<Entity, string> waiting = new Dictionary<Entity, string>();
+        private System.Predicate<Entity> retryFacilityExists;
         private readonly DispatchRotation rotation = new DispatchRotation();
         private readonly List<(Entity Site, DeathcareFacilityData Data, float3 Position, int Room)> crematoria =
             new List<(Entity, DeathcareFacilityData, float3, int)>();
@@ -55,6 +66,9 @@ namespace CemeteryTransfers
         {
             public Entity Cemetery, Crematorium;
             public uint Frame;
+            // The reason and leg are available only for failures observed this session.
+            public string Reason;
+            public bool Returning;
         }
 
         protected override void OnCreate()
@@ -78,6 +92,7 @@ namespace CemeteryTransfers
                     ComponentType.ReadOnly<Destroyed>(), ComponentType.ReadOnly<Abandoned>(),
                     ComponentType.ReadOnly<UnderConstruction>(), ComponentType.ReadOnly<Game.Objects.OutsideConnection>() }
             });
+            retryFacilityExists = IsCurrentFacility;
         }
 
         public override int GetUpdateInterval(SystemUpdatePhase phase) => 16;
@@ -95,18 +110,107 @@ namespace CemeteryTransfers
             Dispatch(frame);
         }
 
+        private string InactiveReason(Entity entity)
+        {
+            var building = EntityManager.GetComponentData<Building>(entity);
+            if (BuildingUtils.CheckOption(building, BuildingOption.Inactive)) return "inactive";
+            if (!EntityManager.Exists(building.m_RoadEdge)) return "noRoad";
+            var efficiency = EntityManager.GetBuffer<Efficiency>(entity, true);
+            if (BuildingUtils.GetImmediateEfficiency(efficiency) <= 0 || BuildingUtils.GetEfficiency(efficiency) <= 0)
+                return "noEfficiency";
+            return null;
+        }
+
         private bool TryFacility(Entity entity, out DeathcareFacilityData data)
         {
             data = default;
             if (!EntityManager.Exists(entity) || !facilities.MatchesIgnoreFilter(entity)) return false;
-            var building = EntityManager.GetComponentData<Building>(entity);
-            if (BuildingUtils.CheckOption(building, BuildingOption.Inactive) ||
-                !EntityManager.Exists(building.m_RoadEdge)) return false;
-            var efficiency = EntityManager.GetBuffer<Efficiency>(entity, true);
-            if (BuildingUtils.GetImmediateEfficiency(efficiency) <= 0 || BuildingUtils.GetEfficiency(efficiency) <= 0)
-                return false;
+            if (InactiveReason(entity) != null) return false;
             var prefab = EntityManager.GetComponentData<PrefabRef>(entity).m_Prefab;
             return UpgradeUtils.TryGetCombinedComponent(EntityManager, entity, prefab, out data) && data.m_StorageCapacity > 0;
+        }
+
+        private bool IsCurrentFacility(Entity site) =>
+            site != Entity.Null && EntityManager.Exists(site) && facilities.MatchesIgnoreFilter(site);
+
+        private bool TryCemetery(Entity site, out DeathcareFacilityData data)
+        {
+            data = default;
+            if (!IsCurrentFacility(site)) return false;
+            var prefab = EntityManager.GetComponentData<PrefabRef>(site).m_Prefab;
+            return EntityManager.Exists(prefab) &&
+                UpgradeUtils.TryGetCombinedComponent(EntityManager, site, prefab, out data) &&
+                data.m_LongTermStorage && data.m_StorageCapacity > 0;
+        }
+
+        internal bool IsCemetery(Entity site) => TryCemetery(site, out _);
+
+        internal bool TryGetStatus(Entity cemetery, out CemeteryStatus status)
+        {
+            status = default;
+            if (!TryCemetery(cemetery, out var data)) return false;
+            status.Capacity = data.m_StorageCapacity;
+            status.Stored = EntityManager.GetComponentData<DeathcareFacility>(cemetery).m_LongTermStoredCount;
+            status.Used = Occupancy(cemetery, status.Stored);
+            status.Needed = TransfersNeeded(status.Used, status.Capacity);
+            ReadRetry(cemetery, simulation.frameIndex, ref status);
+            foreach (var trip in trips)
+            {
+                if (trip.Cemetery != cemetery || !StillAssigned(trip)) continue;
+                status.Vehicle = trip.Vehicle;
+                status.Crematorium = trip.Crematorium;
+                status.State = trip.Cargo > 0 ? "returning" :
+                    EntityManager.HasComponent<Unspawned>(trip.Vehicle) ? "dispatching" : "outbound";
+                status.Load = trip.Cargo > 0 ? trip.Cargo : trip.Capacity;
+                return true;
+            }
+            status.State = InactiveReason(cemetery);
+            if (status.State != null) return true;
+            if (status.Needed == 0) status.State = "ready";
+            else if (status.Stored <= 0) status.State = "noStored";
+            else if (!waiting.TryGetValue(cemetery, out status.State) ||
+                (status.State == "cooldown" && status.RetryMinutes == 0)) status.State = "waiting";
+            return true;
+        }
+
+        // A native service call can take the vehicle between the last transfer
+        // tick and an info panel refresh. Never identify it as our current hearse.
+        private bool StillAssigned(Trip trip)
+        {
+            var vehicle = trip.Vehicle;
+            bool returning = trip.Cargo > 0;
+            return IsCurrentFacility(trip.Crematorium) &&
+                EntityManager.Exists(vehicle) && movingHearses.MatchesIgnoreFilter(vehicle) &&
+                EntityManager.GetComponentData<Owner>(vehicle).m_Owner == trip.Crematorium &&
+                !VehicleUtils.PathfindFailed(EntityManager.GetComponentData<PathOwner>(vehicle)) &&
+                EntityManager.GetComponentData<Target>(vehicle).m_Target == (returning ? trip.Crematorium : trip.Cemetery) &&
+                EntityManager.HasBuffer<ServiceDispatch>(vehicle) &&
+                IsTransferVehicle(EntityManager.GetComponentData<Hearse>(vehicle), returning,
+                    EntityManager.GetBuffer<ServiceDispatch>(vehicle, true).Length);
+        }
+
+        private void ReadRetry(Entity cemetery, uint frame, ref CemeteryStatus status)
+        {
+            status.RetryMinutes = 0;
+            status.RetryCrematorium = Entity.Null;
+            status.Failure = string.Empty;
+            status.FailedReturning = false;
+            uint earliest = uint.MaxValue;
+            foreach (var pair in failures)
+            {
+                if (pair.Cemetery != cemetery) continue;
+                uint elapsed = unchecked(frame - pair.Frame);
+                if (elapsed >= RetryInterval || RetryInterval - elapsed >= earliest) continue;
+                // A demolished facility may have a pending cooldown until the next scan.
+                // Skip it in the panel without altering the saved dispatch history.
+                if (!retryFacilityExists(pair.Crematorium)) continue;
+                earliest = RetryInterval - elapsed;
+                status.RetryCrematorium = pair.Crematorium;
+                status.Failure = pair.Reason ?? string.Empty;
+                status.FailedReturning = pair.Returning;
+            }
+            if (earliest != uint.MaxValue)
+                status.RetryMinutes = (int)((1440L * earliest + TimeSystem.kTicksPerDay - 1) / TimeSystem.kTicksPerDay);
         }
 
         private int Occupancy(Entity site, int stored) =>
@@ -171,6 +275,7 @@ namespace CemeteryTransfers
         {
             RefreshCooldowns(frame);
             cemeteryLoads.Clear();
+            waiting.Clear();
             crematoria.Clear();
             using (var sites = facilities.ToEntityArray(Allocator.Temp))
             {
@@ -183,7 +288,12 @@ namespace CemeteryTransfers
                         if (stored <= 0) continue;
                         int used = Occupancy(site, stored);
                         int load = math.min(stored, TransfersNeeded(used, data.m_StorageCapacity));
-                        if (load > 0) cemeteryLoads.Add(site, load);
+                        if (load > 0)
+                        {
+                            cemeteryLoads.Add(site, load);
+                            // Includes cemeteries not reached before all homes were assigned.
+                            waiting[site] = "noHome";
+                        }
                     }
                     else if (data.m_ProcessingRate > 0)
                         crematoria.Add((site, data, default, 0));
@@ -219,7 +329,12 @@ namespace CemeteryTransfers
             int index = FindCrematorium(source);
             if (index < 0) return false;
             var destination = crematoria[index];
-            if (!SendHearse(source, destination.Site, math.min(load, destination.Room), frame)) return false;
+            if (!SendHearse(source, destination.Site, math.min(load, destination.Room), frame))
+            {
+                waiting[source] = "noVehicle";
+                return false;
+            }
+            waiting.Remove(source);
             crematoria.RemoveAt(index);
             return true;
         }
@@ -238,6 +353,7 @@ namespace CemeteryTransfers
         private int FindCrematorium(Entity source)
         {
             int best = -1;
+            bool covered = false, available = false;
             float bestDistance = float.MaxValue;
             float3 position = EntityManager.GetComponentData<Game.Objects.Transform>(source).m_Position;
             var districts = GetBufferLookup<ServiceDistrict>(true);
@@ -246,10 +362,13 @@ namespace CemeteryTransfers
             {
                 var destination = crematoria[i];
                 if (!AreaUtils.CheckServiceDistrict(district, destination.Site, districts)) continue;
+                covered = true;
                 if (onCooldown.Count != 0 && onCooldown.Contains((source, destination.Site))) continue;
+                available = true;
                 float distance = math.distancesq(position, destination.Position);
                 if (distance < bestDistance) { best = i; bestDistance = distance; }
             }
+            if (best < 0) waiting[source] = !covered ? "district" : available ? "waiting" : "cooldown";
             return best;
         }
 
@@ -375,7 +494,8 @@ namespace CemeteryTransfers
 
         private bool Fail(Trip trip, uint frame, string reason)
         {
-            failures.Add(new FailedPair { Cemetery = trip.Cemetery, Crematorium = trip.Crematorium, Frame = frame });
+            failures.Add(new FailedPair { Cemetery = trip.Cemetery, Crematorium = trip.Crematorium,
+                Frame = frame, Reason = reason, Returning = trip.Cargo > 0 });
             Debug.Log($"[CemeteryTransfers] Closed incomplete trip {trip.Vehicle} without changing storage. " +
                 $"Reason={reason}, leg={(trip.Cargo > 0 ? "return" : "outbound")}, cemetery={trip.Cemetery}, crematorium={trip.Crematorium}.");
             return true;
@@ -385,6 +505,7 @@ namespace CemeteryTransfers
         {
             trips.Clear();
             failures.Clear();
+            waiting.Clear();
             onCooldown.Clear();
             rotation.Clear();
             scanned = false;

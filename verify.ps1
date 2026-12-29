@@ -4,6 +4,17 @@ $managed = Join-Path $GamePath 'Cities2_Data/Managed'
 $dll = Join-Path $PSScriptRoot 'dist/CemeteryTransfers/CemeteryTransfers.dll'
 $null = [Reflection.Assembly]::LoadFrom((Join-Path $managed 'Game.dll'))
 $mod = [Reflection.Assembly]::LoadFrom($dll)
+$fileVersion = $mod.GetCustomAttributesData() | Where-Object { $_.AttributeType.Name -eq 'AssemblyFileVersionAttribute' }
+if ($mod.GetName().Version -ne [version]'1.0.0.0' -or $fileVersion.ConstructorArguments[0].Value -ne '1.4.0.0') {
+    throw 'Unexpected assembly identity or file version. Rebuild with build.ps1.'
+}
+foreach ($file in 'CemeteryTransfers.mjs','CemeteryTransfers.css') {
+    $asset = Join-Path (Split-Path $dll) $file
+    if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or !(Get-Item -LiteralPath $asset).Length -or
+        (Get-FileHash -LiteralPath $asset).Hash -ne (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $file)).Hash) {
+        throw "Missing, empty or stale panel asset $file. Rebuild with build.ps1."
+    }
+}
 $system = $mod.GetType('CemeteryTransfers.TransferSystem', $true)
 $phase = [Game.SystemUpdatePhase]::GameSimulation
 $nativeAI = [Activator]::CreateInstance([Game.Simulation.HearseAISystem])
@@ -57,6 +68,72 @@ try {
     if (!($schedule | Where-Object { $_.Operand.Name -eq 'UpdateBefore' -and
         ($_.Operand.GenericArguments.FullName -join ',') -eq 'CemeteryTransfers.TransferSystem,Game.Simulation.HearseAISystem' })) {
         throw 'Transfers must be checked before the native hearse tick.'
+    }
+    $panel = $module.GetType('CemeteryTransfers.TransferStatusUISystem')
+    $section = $module.GetType('CemeteryTransfers.TransferStatusSection')
+    $registration = @($schedule | Where-Object {
+        $_.Operand.Name -eq 'UpdateAt' -and $_.Operand.GenericArguments[0].FullName -eq $panel.FullName
+    })
+    if ($panel.BaseType.FullName -ne 'Game.UI.UISystemBase' -or $section.BaseType.FullName -ne 'Game.UI.InGame.InfoSectionBase' -or
+        $registration.Count -ne 1 -or $registration[0].Previous.Operand -ne [int][Game.SystemUpdatePhase]::UIUpdate) {
+        throw 'The selected cemetery panel must register once in UIUpdate.'
+    }
+    $create = ($panel.Methods | Where-Object Name -eq 'OnCreate').Body.Instructions
+    $writePanel = ($panel.Methods | Where-Object Name -eq 'WriteStatus').Body.Instructions
+    if (@($create | Where-Object { $_.Operand.Name -eq 'AddTopSection' }).Count -ne 1 -or
+        $create.Operand.Name -notcontains 'AddBinding' -or
+        $create.Operand -cnotcontains 'CemeteryTransfers' -or $create.Operand -cnotcontains 'status' -or
+        $writePanel.Operand.Name -notcontains 'TryGetStatus') {
+        throw 'Expected the CemeteryTransfers.status binding to read the transfer system for the selected building.'
+    }
+    $follow = ($panel.Methods | Where-Object Name -eq 'FollowHearse').Body.Instructions
+    if ($create.Operand -cnotcontains 'follow' -or $follow.Operand.Name -notcontains 'TryGetStatus' -or
+        $follow.Operand.Name -notcontains 'Focus' -or @($follow | Where-Object { $_.Operand.Name -eq 'Version' }).Count -lt 2) {
+        throw 'Following a hearse requires a current assignment and both entity versions.'
+    }
+    # Traverse the actual DLL's status helpers too. No panel read should run a dispatch,
+    # walk the city's entity queries, or mutate the transfer system and its collections.
+    $statusCalls = ($type.Methods | Where-Object Name -eq 'TryGetStatus').Body.Instructions.Operand.Name
+    $track = ($panel.Methods | Where-Object Name -eq 'Trackable').Body.Instructions
+    $snapshot = ($type.Methods | Where-Object Name -eq 'TryGetStatus').Body.Instructions
+    $init = ($type.Methods | Where-Object Name -eq 'OnCreate').Body.Instructions
+    if ($init.Operand.Name -notcontains 'IsCurrentFacility' -or $init.Operand.Name -notcontains 'retryFacilityExists') {
+        throw 'The retry view must validate facilities in the current city.'
+    }
+    foreach ($check in @('Trackable','TryGetStatus')) {
+        $instructions = if ($check -eq 'Trackable') { $track } else { $snapshot }
+        if (!($instructions | Where-Object { $_.Operand.Name -eq 'HasComponent' -and
+            $_.Operand.GenericArguments[0].FullName -eq 'Game.Objects.Unspawned' })) {
+            throw "Missing unspawned vehicle guard in $check."
+        }
+    }
+    if ($snapshot.Operand -cnotcontains 'dispatching' -or $follow.Operand.Name -notcontains 'Trackable' -or
+        $writePanel.Operand.Name -notcontains 'Trackable') { throw 'Check departure state and tracking guards.' }
+    foreach ($required in 'Occupancy','TransfersNeeded','ReadRetry') {
+        if ($statusCalls -notcontains $required) { throw "Status bypassed $required." }
+    }
+    $visitedMethods = [Collections.Generic.HashSet[string]]::new()
+    $pendingMethods = [Collections.Generic.Queue[string]]::new()
+    $pendingMethods.Enqueue('TryGetStatus')
+    $pendingMethods.Enqueue('IsCemetery')
+    while ($pendingMethods.Count) {
+        $member = $pendingMethods.Dequeue()
+        if (!$visitedMethods.Add($member)) { continue }
+        $body = ($type.Methods | Where-Object Name -eq $member).Body.Instructions
+        if (!$body) { throw "Missing selected building helper $member." }
+        foreach ($op in $body) {
+            $target = $op.Operand
+            if ($op.OpCode.Code -in 'Stfld','Stsfld' -and $target.DeclaringType.FullName -eq $type.FullName) {
+                throw "$member changes transfer state at $op"
+            }
+            if ($op.OpCode.Code -notin 'Call','Callvirt') { continue }
+            if ($target.Name -in 'Dispatch','AdvanceTrip','RefreshCooldowns','ToEntityArray','ToComponentDataArray',
+                'CreateEntity','DestroyEntity','SetComponentData','AddComponent','AddComponentData','RemoveComponent',
+                'Add','Clear','Remove','RemoveAt','RemoveRange','set_Item') {
+                throw "$member must only observe the selected cemetery. Found $op"
+            }
+            if ($target.DeclaringType.FullName -eq $type.FullName) { $pendingMethods.Enqueue($target.Name) }
+        }
     }
     $dispatchCalls = ($type.Methods | Where-Object Name -eq 'Dispatch').Body.Instructions.Operand.Name
     $searchCalls = ($type.Methods | Where-Object Name -eq 'FindCrematorium').Body.Instructions.Operand.Name
@@ -198,6 +275,57 @@ foreach ($token in $cooldownSave) { $reader.Values.Enqueue($token) }
 $transfer = [Activator]::CreateInstance($system)
 $read.Invoke($transfer,[object[]]@($reader))
 $cooldownIndex = $system.GetField('onCooldown',$flags).GetValue($transfer)
+$statusType = $mod.GetType('CemeteryTransfers.CemeteryStatus', $true)
+$facilityCheck = $system.GetField('retryFacilityExists',$flags)
+$facilityCheck.SetValue($transfer,[Predicate[Unity.Entities.Entity]]{ param($e) $true })
+$readRetry = $system.GetMethod('ReadRetry',$flags)
+function Assert-RetryView($site, [uint32]$frame, $homeSiteExpected, [int]$minutes, [string]$reason = '', [bool]$returnLeg = $false) {
+    $inputArgs = [object[]]@($site, $frame, [Activator]::CreateInstance($statusType))
+    $readRetry.Invoke($transfer, $inputArgs)
+    $snapshot = $inputArgs[2]
+    if ($statusType.GetField('RetryMinutes',$flags).GetValue($snapshot) -ne $minutes -or
+        !$statusType.GetField('RetryCrematorium',$flags).GetValue($snapshot).Equals($homeSiteExpected) -or
+        $statusType.GetField('Failure',$flags).GetValue($snapshot) -cne $reason -or
+        $statusType.GetField('FailedReturning',$flags).GetValue($snapshot) -ne $returnLeg) {
+        throw "Wrong retry time, crematorium or failure details for $site at frame $frame."
+    }
+}
+# The save has timestamps but no failure reason or direction. Read before the first
+# dispatch scan, including two pairs a single tick apart across uint rollover.
+Assert-RetryView $source 0 $homeSite 1
+Assert-RetryView $source 1 $otherHome 1
+Assert-RetryView $source 2 ([Unity.Entities.Entity]::Null) 0
+Assert-RetryView $otherSource 1 $homeSite 180
+Assert-RetryView $otherSource ($retry / 2) $homeSite 90
+Assert-RetryView $otherSource $retry ([Unity.Entities.Entity]::Null) 0
+$reused = [Unity.Entities.Entity]::new()
+$reused.Index = $source.Index
+$reused.Version = $source.Version + 1
+Assert-RetryView $reused 0 ([Unity.Entities.Entity]::Null) 0
+# Simulate the transient details of a failure observed in this session. The
+# earliest pair changes after just one tick. Details must stay with that pair.
+$failureList = $system.GetField('failures',$flags).GetValue($transfer)
+$pair = $failureList[1]
+$pair.Reason = 'pathfinding failed'
+$pair.Returning = $true
+$failureList[1] = $pair
+Assert-RetryView $source 0 $homeSite 1
+Assert-RetryView $source 1 $otherHome 1 'pathfinding failed' $true
+Assert-RetryView $source 2 ([Unity.Entities.Entity]::Null) 0
+# Demolishing the first facility must reveal the other pair, with its own reason.
+$facilityCheck.SetValue($transfer,[Predicate[Unity.Entities.Entity]]{ param($e) $e.Equals($otherHome) })
+Assert-RetryView $source 0 $otherHome 1 'pathfinding failed' $true
+$facilityCheck.SetValue($transfer,[Predicate[Unity.Entities.Entity]]{ param($e) $false })
+Assert-RetryView $source 0 ([Unity.Entities.Entity]::Null) 0
+Write-Output 'Passed retry selection after one or both crematoriums were removed.'
+if ($cooldownIndex.Count) { throw 'Reading the panel rebuilt the dispatch index.' }
+$writer = [Reflection.DispatchProxy]::Create($writerType,[CemeterySaveStream])
+$write.Invoke($transfer,[object[]]@($writer))
+foreach ($token in $cooldownSave) {
+    if (!$writer.Values.Dequeue().Equals($token)) { throw 'Reading the panel changed the retry or save data.' }
+}
+if ($writer.Values.Count) { throw 'Unexpected save data after panel reads.' }
+Write-Output 'Passed UI registration, assets, read-only helpers, per-site retry clock, entity reuse and saved failure checks.'
 $refreshCooldown = $system.GetMethod('RefreshCooldowns',$flags)
 $refreshCooldown.Invoke($transfer,[object[]]@([uint32]1))
 if ($cooldownIndex.Count -ne 2 -or !$cooldownIndex.Contains([ValueTuple]::Create($source,$otherHome)) -or

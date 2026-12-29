@@ -4,6 +4,19 @@
 
 CemeteryTransfers dispatches a hearse from a nearby eligible crematorium when a cemetery has less than 5% of its capacity free. The mod runs automatically while your Cities: Skylines II city is playing and has no settings panel.
 
+## 1.4.0 · Cemetery transfer status
+
+Select a cemetery and expand **Cemetery transfers** in the building information panel. The section follows the game language, using Korean or English. It stays hidden on crematoriums and ordinary buildings.
+
+- The white mark shows 95% occupancy. Exactly 5% free requires no further dispatch. The panel shows the full count even if it exceeds capacity. **To reach 5% free** counts all burials that would need to move at the current occupancy.
+- **Pickup** gives the maximum for the current trip. **In transit** shows the load returning to the crematorium. Both sites update their counts after the arrival checks. Use **Follow hearse** to focus the camera on the vehicle while it is assigned to this cemetery.
+- Operating status, road access and efficiency reflect the selected building. **Last dispatch check** reports eligibility, service district or retry constraints observed during the most recent dispatch pass.
+- The retry timer shows when the first affected crematorium can be considered again, in city time. Another crematorium may already be serving this cemetery. Dispatch can take longer. The reason and direction appear only for interruptions observed in the current session.
+
+The panel shows **Awaiting departure** after assignment until the hearse appears on the map. The tracking button is available while the vehicle is on the map. The retry timer skips demolished crematoriums.
+
+The numbers after names distinguish facilities and vehicles with the same name. They can change when you reload the city. Collapsing the section stops detail updates. Dispatch rules and the save format are unchanged.
+
 ## 1.3.3
 
 Incomplete trip logs now identify the reason, direction, cemetery and crematorium. Each dispatch pass indexes the pairs on cooldown once. The save format and retry interval are unchanged.
@@ -41,8 +54,9 @@ Use Windows, PowerShell 7, and a local Cities: Skylines II installation. The mod
 ```powershell
 pwsh -File ./build.ps1
 pwsh -File ./verify.ps1
+node ./verify-ui.mjs
 ```
 
-The verification script checks the cemetery's 5% threshold, the crematorium's intake reserve, capacity checks at dispatch and arrival, dispatch rotation, and four save layouts.
+The verification script checks the cemetery's 5% threshold, the crematorium's intake reserve, capacity checks at dispatch and arrival, dispatch rotation, and four save layouts. The UI tests use Node.js 20 or later and cover localization, selection changes, collapsing and tracking requests.
 
 To install the local build, close the game and copy the entire `dist/CemeteryTransfers` folder into `%USERPROFILE%\AppData\LocalLow\Colossal Order\Cities Skylines II\Mods`.

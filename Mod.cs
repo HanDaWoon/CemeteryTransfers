@@ -5,7 +5,7 @@ using Game.Simulation;
 using UnityEngine;
 
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.3.3.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 namespace CemeteryTransfers
 {
@@ -14,7 +14,8 @@ namespace CemeteryTransfers
         public void OnLoad(UpdateSystem updates)
         {
             updates.UpdateBefore<TransferSystem, HearseAISystem>(SystemUpdatePhase.GameSimulation);
-            Debug.Log("[CemeteryTransfers] Loaded v1.3.3 (round-robin cemetery transfers below 5% free space).");
+            updates.UpdateAt<TransferStatusUISystem>(SystemUpdatePhase.UIUpdate);
+            Debug.Log("[CemeteryTransfers] Loaded v1.4.0 (cemetery transfer status and dispatch below 5% free space).");
         }
 
         public void OnDispose() { }
