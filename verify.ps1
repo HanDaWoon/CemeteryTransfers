@@ -5,7 +5,7 @@ $dll = Join-Path $PSScriptRoot 'dist/CemeteryTransfers/CemeteryTransfers.dll'
 $null = [Reflection.Assembly]::LoadFrom((Join-Path $managed 'Game.dll'))
 $mod = [Reflection.Assembly]::LoadFrom($dll)
 $fileVersion = $mod.GetCustomAttributesData() | Where-Object { $_.AttributeType.Name -eq 'AssemblyFileVersionAttribute' }
-if ($mod.GetName().Version -ne [version]'1.0.0.0' -or $fileVersion.ConstructorArguments[0].Value -ne '1.4.0.0') {
+if ($mod.GetName().Version -ne [version]'1.0.0.0' -or $fileVersion.ConstructorArguments[0].Value -ne '1.4.1.0') {
     throw 'Unexpected assembly identity or file version. Rebuild with build.ps1.'
 }
 foreach ($file in 'CemeteryTransfers.mjs','CemeteryTransfers.css') {
@@ -14,6 +14,11 @@ foreach ($file in 'CemeteryTransfers.mjs','CemeteryTransfers.css') {
         (Get-FileHash -LiteralPath $asset).Hash -ne (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $file)).Hash) {
         throw "Missing, empty or stale panel asset $file. Rebuild with build.ps1."
     }
+}
+$uiVersion = ([version]$fileVersion.ConstructorArguments[0].Value).ToString(3)
+$uiModule = Join-Path (Split-Path $dll) 'CemeteryTransfers.mjs'
+if ((Get-Content -LiteralPath $uiModule -TotalCount 8) -notcontains " * Version: $uiVersion") {
+    throw "Expected the panel version to match CemeteryTransfers $uiVersion."
 }
 $system = $mod.GetType('CemeteryTransfers.TransferSystem', $true)
 $phase = [Game.SystemUpdatePhase]::GameSimulation

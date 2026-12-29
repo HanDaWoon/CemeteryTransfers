@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 
-let locale = "ko-KR", open = true, selected = { index: 12, version: 2 };
+let locale = "ko-KR", selected = { index: 12, version: 2 };
+let previousRoot, open;
 let data = { site: 12, version: 2, capacity: 1000, used: 950, stored: 950, needed: 0, state: "ready" };
 const subscriptions = [], calls = [];
 globalThis.window = {
     React: {
-        createElement(type, props, ...children) { return { type, props: props || {}, children }; },
-        useState(initial) { assert.equal(initial, true); return [open, v => { open = v; }]; }
+        createElement(type, props, ...children) {
+            const { key, ...rest } = props || {};
+            return { type, key, props: rest, children };
+        },
+        useState(initial) {
+            assert.equal(initial, false);
+            open ??= initial;
+            return [open, v => { open = v; }];
+        }
     },
     "cs2/api": {
         bindValue: (group, key) => group + "." + key,
@@ -37,11 +45,33 @@ function flatten(node) {
     if (typeof node.type === "function") return flatten(node.type(node.props));
     return [node, ...node.children.flatMap(flatten)];
 }
-const view = () => flatten(section());
+function view() {
+    // React remounts the stateful root when its type or key changes.
+    const root = section();
+    if (!root || root.type !== previousRoot?.type || root.key !== previousRoot?.key) open = undefined;
+    previousRoot = root;
+    return flatten(root);
+}
 const text = () => view().filter(x => typeof x === "string" && x.length).join(" ");
 const get = name => view().find(x => x?.props?.className === "cemt-" + name);
+function expectCollapsed() {
+    subscriptions.length = 0;
+    const header = get("header");
+    assert.equal(header.props["aria-expanded"], false);
+    assert.equal(header.children[1].children[0], "+");
+    assert.equal(get("follow"), undefined);
+    assert.ok(!subscriptions.includes("CemeteryTransfers.status"));
+}
+function expand() {
+    expectCollapsed();
+    get("header").props.onClick();
+    assert.equal(get("header").props["aria-expanded"], true);
+    assert.ok(subscriptions.includes("CemeteryTransfers.status"));
+}
+expand();
 assert.match(text(), /빈자리 50자리 · 5%/);
 assert.doesNotMatch(text(), /확보까지/);
+selected = { ...selected };
 data = { ...data, capacity: 10000, used: 9501, stored: 9500, needed: 1, state: "waiting" };
 assert.match(text(), /499자리 · 4.99% 장기 안치 9,500구 여유 5% 확보까지 1구/);
 data = { ...data, capacity: 1500, used: 1523, stored: 1523, needed: 98, state: "returning",
@@ -66,6 +96,7 @@ data.state = "outbound";
 data.load = 4;
 assert.match(text(), /수거 예정 최대 4구/);
 locale = "en-US";
+assert.equal(get("header").props["aria-expanded"], true);
 assert.match(text(), /Pickup Up to 4.*Follow hearse.*Return stopped No route found/);
 for (const lang of ["en-US", "de-DE", "ko-KR", "ko_kr"]) {
     locale = lang;
@@ -91,15 +122,25 @@ for (const lang of ["en-US", "de-DE", "ko-KR", "ko_kr"]) {
 data.state = "noHome";
 data.retryMinutes = 0;
 assert.doesNotMatch(text(), /H-7|East|West|재시도|따라가기/);
-selected.version++;
+selected = { index: 12, version: 3 };
+expand();
 assert.match(text(), /정보 확인 중/);
 assert.doesNotMatch(text(), /1,523/);
-selected = { index: 22, version: 2 };
+data = { ...data, version: 3 };
+assert.match(text(), /1,523/);
+selected = { index: 22, version: 3 };
+expand();
 assert.match(text(), /정보 확인 중/);
+assert.doesNotMatch(text(), /1,523/);
 get("header").props.onClick();
-subscriptions.length = 0;
-assert.equal(get("header").props["aria-expanded"], false);
-assert.ok(!subscriptions.includes("CemeteryTransfers.status"));
+expectCollapsed();
+expand();
+selected = { index: 12, version: 2 };
+data = { ...data, version: 2 };
+expand();
+assert.match(text(), /1,523/);
 selected = null;
-assert.equal(section(), null);
-console.log("Passed 13 transfer states, 8 failure reasons, language switches, overcapacity, retry, tracking and stale selection checks.");
+assert.deepEqual(view(), [null]);
+selected = { index: 12, version: 2 };
+expectCollapsed();
+console.log("Passed default collapse, selection resets, lazy subscription, 13 transfer states, 8 failure reasons, language switches, overcapacity, retry, tracking and stale selection checks.");

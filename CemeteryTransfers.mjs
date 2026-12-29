@@ -3,7 +3,7 @@
  *
  * Id: CemeteryTransfers
  * Author: CemeteryTransfers
- * Version: 1.4.0
+ * Version: 1.4.1
  * Dependencies:
  */
 const { createElement: h, useState } = window.React;
@@ -107,14 +107,18 @@ function StatusBody({ site, t }) {
 }
 
 function TransferStatus() {
-    const [open, setOpen] = useState(true);
-    const t = /^ko(?:[-_]|$)/i.test(useValue(locale)) ? ko : en;
     const site = useValue(selected);
     if (!site || !site.index) return null;
+    return h(TransferSection, { key: site.index + "-" + site.version, site });
+}
+
+function TransferSection({ site }) {
+    const [open, setOpen] = useState(false);
+    const t = /^ko(?:[-_]|$)/i.test(useValue(locale)) ? ko : en;
     return h("section", { className: "cemt-section", "aria-label": t.title },
         h("button", { type: "button", className: "cemt-header", "aria-expanded": open, onClick: () => setOpen(!open) },
             h("strong", null, t.title), h("span", { "aria-hidden": true }, open ? "−" : "+")),
-        open && h(StatusBody, { key: site.index + "-" + site.version, site, t }));
+        open && h(StatusBody, { site, t }));
 }
 
 export default function register(registry) {

@@ -4,9 +4,13 @@
 
 CemeteryTransfers dispatches a hearse from a nearby eligible crematorium when a cemetery has less than 5% of its capacity free. The mod runs automatically while your Cities: Skylines II city is playing and has no settings panel.
 
+## 1.4.1 · Transfer details start collapsed
+
+Click **Cemetery transfers** in the building information panel to see details. The section stays open through status and language changes. Selecting another cemetery or clearing the selection resets it. Detail updates stop while the section is collapsed.
+
 ## 1.4.0 · Cemetery transfer status
 
-Select a cemetery and expand **Cemetery transfers** in the building information panel. The section follows the game language, using Korean or English. It stays hidden on crematoriums and ordinary buildings.
+The section follows the game language, using Korean or English. It stays hidden on crematoriums and ordinary buildings.
 
 - The white mark shows 95% occupancy. Exactly 5% free requires no further dispatch. The panel shows the full count even if it exceeds capacity. **To reach 5% free** counts all burials that would need to move at the current occupancy.
 - **Pickup** gives the maximum for the current trip. **In transit** shows the load returning to the crematorium. Both sites update their counts after the arrival checks. Use **Follow hearse** to focus the camera on the vehicle while it is assigned to this cemetery.
@@ -15,7 +19,7 @@ Select a cemetery and expand **Cemetery transfers** in the building information 
 
 The panel shows **Awaiting departure** after assignment until the hearse appears on the map. The tracking button is available while the vehicle is on the map. The retry timer skips demolished crematoriums.
 
-The numbers after names distinguish facilities and vehicles with the same name. They can change when you reload the city. Collapsing the section stops detail updates. Dispatch rules and the save format are unchanged.
+The numbers after names distinguish facilities and vehicles with the same name. They can change when you reload the city. Dispatch rules and the save format are unchanged.
 
 ## 1.3.3
 
